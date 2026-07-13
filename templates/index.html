@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Fichário — notas rápidas</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;1,9..144,500&family=Source+Sans+3:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="{{ url_for('static', filename='index.css') }}">
+</head>
+<body>
+
+<div class="shell">
+  <header class="top">
+    <div>
+      <p class="brand-eyebrow">Fichário digital</p>
+      <h1 class="brand">Notas
+        <small>Cada nota é um cartão. Clique para abrir, use os três pontos para editar, apagar ou converter.</small>
+      </h1>
+    </div>
+    <button class="btn-new" id="btn-create">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      Nova nota
+    </button>
+  </header>
+
+  <main class="grid" id="grid"></main>
+</div>
+
+<!-- ============ overlay: visualizar nota ============ -->
+<div class="overlay" id="view-overlay">
+  <div class="sheet">
+    <button class="sheet-close" id="view-close" aria-label="Fechar">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+    <p class="sheet-eyebrow" id="view-badge">Nota</p>
+    <h2 id="view-title"></h2>
+    <span id="view-date"></span>
+    <div id="view-body"></div>
+    <div class="view-actions">
+      <button class="btn btn-primary" id="view-edit-btn">Editar</button>
+      <button class="btn btn-ghost" id="view-close-btn">Fechar</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ overlay: criar / editar nota ============ -->
+<div class="overlay" id="edit-overlay">
+  <div class="sheet">
+    <button class="sheet-close" id="edit-close" aria-label="Fechar">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+    <p class="sheet-eyebrow" id="edit-eyebrow">Novo cartão</p>
+    <div class="field">
+      <label for="edit-title">Título</label>
+      <input id="edit-title" type="text" placeholder="Dê um nome a esta nota" autocomplete="off">
+    </div>
+    <div class="field">
+      <label for="edit-body">Conteúdo (aceita markdown)</label>
+      <textarea id="edit-body" placeholder="# Título&#10;&#10;Escreva aqui. Use **negrito**, *itálico*, listas com - item, [links](url) e ```código```."></textarea>
+      <p class="hint">Dica: depois de salvar, use os três pontos no cartão para converter markdown em HTML renderizado.</p>
+    </div>
+    <div class="view-actions">
+      <button class="btn btn-primary" id="btn-save">Salvar nota</button>
+      <button class="btn btn-ghost" id="btn-cancel">Cancelar</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function(){
+  "use strict";
+
+  const API_URL = "";
+  const TAB_COLORS = ["#4d7c74","#c79a3a","#a8503f","#6a83a8","#8a6a9c"];
+
+  let notas = [];
+  let editingId = null;
+  let viewingId = null;
+  let openMenuId = null;
+
+  const grid = document.getElementById("grid");
+  const viewOverlay = document.getElementById("view-overlay");
+  const editOverlay = document.getElementById("edit-overlay");
+
+  // ---------- API ----------
+  async function apiGet(path) {
+    const r = await fetch(API_URL + path);
+    if (!r.ok) throw new Error(r.statusText);
+    return r.json();
+  }
+  async function apiPost(path, body) {
+    const r = await fetch(API_URL + path, {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    });
+    if (!r.ok) throw new Error(r.statusText);
+    return r.json();
+  }
+  async function apiPut(path, body) {
+    const r = await fetch(API_URL + path, {
+      method: 'PUT', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    });
+    if (!r.ok) throw new Error(r.statusText);
+    return r.json();
+  }
+  async function apiDelete(path) {
+    const r = await fetch(API_URL + path, {method: 'DELETE'});
+    if (!r.ok) throw new Error(r.statusText);
+    return r.json();
+  }
+
+  // ---------- carregar ----------
+  async function load(){
+    try {
+      notas = await apiGet('/notes');
+    } catch(e) {
+      console.error(e);
+      notas = [];
+    }
+    render();
+  }
+
+  // ---------- markdown -> html (client-side preview) ----------
+  function escapeHtml(str){
+    return str.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  }
+  function markdownToHtml(md){
+    let src = escapeHtml(md).replace(/\r\n/g,"\n");
+    const codeBlocks = [];
+    src = src.replace(/```([\s\S]*?)```/g, (m, code) => {
+      codeBlocks.push(code.trim());
+      return `%%CODEBLOCK${codeBlocks.length-1}%%`;
+    });
+    const lines = src.split("\n");
+    let html = "";
+    let inList = null;
+    let inQuote = false;
+    let paragraph = [];
+    function flushParagraph(){
+      if(paragraph.length){
+        html += `<p>${inlineFormat(paragraph.join(" "))}</p>`;
+        paragraph = [];
+      }
+    }
+    function closeList(){
+      if(inList){ html += `</${inList}>`; inList = null; }
+    }
+    function closeQuote(){
+      if(inQuote){ html += `</blockquote>`; inQuote = false; }
+    }
+    for(let raw of lines){
+      const line = raw;
+      if(/^\s*$/.test(line)){
+        flushParagraph(); closeList(); closeQuote();
+        continue;
+      }
+      const h = line.match(/^(#{1,3})\s+(.*)$/);
+      if(h){
+        flushParagraph(); closeList(); closeQuote();
+        const level = h[1].length;
+        html += `<h${level}>${inlineFormat(h[2])}</h${level}>`;
+        continue;
+      }
+      const quote = line.match(/^>\s?(.*)$/);
+      if(quote){
+        flushParagraph(); closeList();
+        if(!inQuote){ html += `<blockquote>`; inQuote = true; }
+        html += `${inlineFormat(quote[1])}<br>`;
+        continue;
+      } else { closeQuote(); }
+      const ul = line.match(/^\s*[-*]\s+(.*)$/);
+      const ol = line.match(/^\s*\d+\.\s+(.*)$/);
+      if(ul){
+        flushParagraph();
+        if(inList !== "ul"){ closeList(); html += "<ul>"; inList = "ul"; }
+        html += `<li>${inlineFormat(ul[1])}</li>`;
+        continue;
+      }
+      if(ol){
+        flushParagraph();
+        if(inList !== "ol"){ closeList(); html += "<ol>"; inList = "ol"; }
+        html += `<li>${inlineFormat(ol[1])}</li>`;
+        continue;
+      }
+      closeList();
+      paragraph.push(line.trim());
+    }
+    flushParagraph(); closeList(); closeQuote();
+    html = html.replace(/%%CODEBLOCK(\d+)%%/g, (m, i) => {
+      return `<pre><code>${codeBlocks[Number(i)]}</code></pre>`;
+    });
+    return html;
+  }
+  function inlineFormat(text){
+    return text
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\*([^*]+)\*/g, "<em>$1</em>")
+      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  }
+
+  // ---------- formatação ----------
+  function formatDate(ts){
+    const d = new Date(ts);
+    return d.toLocaleDateString("pt-BR", {day:"2-digit", month:"short", year:"numeric"}) +
+           " · " + d.toLocaleTimeString("pt-BR", {hour:"2-digit", minute:"2-digit"});
+  }
+  function snippetOf(nota){
+    const plain = nota.is_html ? nota.content.replace(/<[^>]+>/g," ") : nota.content;
+    return plain.replace(/\s+/g," ").trim();
+  }
+  function randomTilt(){
+    const options = [-1.2,-0.6,0,0.5,1.1,-0.9,0.8];
+    return options[Math.floor(Math.random()*options.length)];
+  }
+
+  // ---------- renderização ----------
+  function render(){
+    grid.innerHTML = "";
+    if(notas.length === 0){
+      grid.innerHTML = `
+        <div class="empty">
+          <div class="mark">— fichário vazio —</div>
+          <p>Nenhuma nota por aqui ainda. Crie o primeiro cartão.</p>
+        </div>`;
+      return;
+    }
+    const ordered = [...notas].sort((a,b) => new Date(b.updated_at) - new Date(a.updated_at));
+    ordered.forEach(nota => {
+      const card = document.createElement("article");
+      card.className = "card";
+      card.style.setProperty("--tilt", (nota.tilt || 0) + "deg");
+      card.style.setProperty("--tab-color", nota.tab || TAB_COLORS[0]);
+      card.dataset.id = nota.id;
+      card.innerHTML = `
+        <div class="card-top">
+          <h3 class="card-title">${escapeHtml(nota.title || "Sem título")}</h3>
+          <div class="menu-wrap">
+            <button class="dots-btn" aria-label="Mais opções" data-action="toggle-menu">
+              <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
+            </button>
+            <div class="dropdown ${openMenuId === nota.id ? "open" : ""}" data-menu>
+              <button data-action="edit">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                Editar
+              </button>
+              <button data-action="convert">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 17V7a2 2 0 0 1 2-2h9l5 5v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z"/><path d="M9 13h6M9 9h3"/></svg>
+                ${nota.is_html ? "Exportar HTML" : "Converter → HTML"}
+              </button>
+              <button data-action="delete" class="danger">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+                Deletar
+              </button>
+            </div>
+          </div>
+        </div>
+        <p class="card-snippet">${escapeHtml(snippetOf(nota)).slice(0,220)}</p>
+        <div class="card-foot">
+          <span class="card-date">${formatDate(nota.updated_at)}</span>
+          <span class="badge ${nota.is_html ? "html" : ""}">${nota.is_html ? "HTML" : "Markdown"}</span>
+        </div>
+      `;
+      grid.appendChild(card);
+    });
+  }
+
+  // ---------- eventos ----------
+  grid.addEventListener("click", (e) => {
+    const card = e.target.closest(".card");
+    if(!card) return;
+    const id = card.dataset.id;
+    const actionBtn = e.target.closest("[data-action]");
+    if(actionBtn){
+      const action = actionBtn.dataset.action;
+      if(action === "toggle-menu"){
+        e.stopPropagation();
+        openMenuId = (openMenuId === id) ? null : id;
+        render();
+        return;
+      }
+      if(action === "edit"){
+        e.stopPropagation();
+        openMenuId = null;
+        openEditor(id);
+        return;
+      }
+      if(action === "convert"){
+        e.stopPropagation();
+        openMenuId = null;
+        convertToHtml(id);
+        return;
+      }
+      if(action === "delete"){
+        e.stopPropagation();
+        openMenuId = null;
+        deleteNote(id);
+        return;
+      }
+    }
+    openViewer(id);
+  });
+
+  document.addEventListener("click", (e) => {
+    if(openMenuId && !e.target.closest(".menu-wrap")){
+      openMenuId = null;
+      render();
+    }
+  });
+
+  async function convertToHtml(id){
+    const nota = notas.find(n => n.id === id);
+    if(!nota) return;
+    
+    if(nota.is_html){
+      // Já convertido: apenas exportar
+      window.open(`/notes/${id}/export`, '_blank');
+      return;
+    }
+    
+    try {
+      // 1. Converte no servidor (persiste)
+      const updated = await apiPost(`/notes/${id}/transform`, {});
+      const idx = notas.findIndex(n => n.id === id);
+      if(idx >= 0) notas[idx] = updated;
+      render();
+      // 2. Baixa o arquivo HTML
+      window.open(`/notes/${id}/export`, '_blank');
+    } catch(e) {
+      alert("Erro ao converter: " + e.message);
+    }
+  }
+
+  async function deleteNote(id){
+    const nota = notas.find(n => n.id === id);
+    if(!nota) return;
+    const ok = confirm(`Apagar a nota "${nota.title || "Sem título"}"? Essa ação não pode ser desfeita.`);
+    if(!ok) return;
+    try {
+      await apiDelete(`/notes/${id}`);
+      notas = notas.filter(n => n.id !== id);
+      render();
+    } catch(e) {
+      alert("Erro ao deletar: " + e.message);
+    }
+  }
+
+  // ---------- visualizar nota (markdown renderizado como preview) ----------
+  function openViewer(id){
+    const nota = notas.find(n => n.id === id);
+    if(!nota) return;
+    viewingId = id;
+
+    document.getElementById("view-badge").textContent = nota.is_html ? "Nota · HTML" : "Nota · Markdown (preview)";
+    document.getElementById("view-title").textContent = nota.title || "Sem título";
+    document.getElementById("view-date").textContent = "Atualizada em " + formatDate(nota.updated_at);
+
+    const body = document.getElementById("view-body");
+    body.classList.add("rendered-html");
+    
+    if(nota.is_html){
+      // HTML salvo no servidor
+      body.innerHTML = nota.content;
+    }else{
+      // Markdown: renderiza preview no cliente
+      body.innerHTML = markdownToHtml(nota.content);
+    }
+
+    viewOverlay.classList.add("open");
+  }
+
+  function closeViewer(){
+    viewOverlay.classList.remove("open");
+    viewingId = null;
+  }
+
+  document.getElementById("view-close").addEventListener("click", closeViewer);
+  document.getElementById("view-close-btn").addEventListener("click", closeViewer);
+  document.getElementById("view-edit-btn").addEventListener("click", () => {
+    const id = viewingId;
+    closeViewer();
+    openEditor(id);
+  });
+  viewOverlay.addEventListener("click", (e) => {
+    if(e.target === viewOverlay) closeViewer();
+  });
+
+  // ---------- criar / editar nota ----------
+  function openEditor(id){
+    editingId = id || null;
+    const titleInput = document.getElementById("edit-title");
+    const bodyInput = document.getElementById("edit-body");
+    const eyebrow = document.getElementById("edit-eyebrow");
+    if(editingId){
+      const nota = notas.find(n => n.id === editingId);
+      eyebrow.textContent = "Editar cartão";
+      titleInput.value = nota.title;
+      bodyInput.value = nota.content;
+    }else{
+      eyebrow.textContent = "Novo cartão";
+      titleInput.value = "";
+      bodyInput.value = "";
+    }
+    editOverlay.classList.add("open");
+    setTimeout(() => titleInput.focus(), 50);
+  }
+
+  function closeEditor(){
+    editOverlay.classList.remove("open");
+    editingId = null;
+  }
+
+  document.getElementById("btn-create").addEventListener("click", () => openEditor(null));
+  document.getElementById("edit-close").addEventListener("click", closeEditor);
+  document.getElementById("btn-cancel").addEventListener("click", closeEditor);
+  editOverlay.addEventListener("click", (e) => {
+    if(e.target === editOverlay) closeEditor();
+  });
+
+  document.getElementById("btn-save").addEventListener("click", async () => {
+    const title = document.getElementById("edit-title").value.trim();
+    const content = document.getElementById("edit-body").value;
+    if(!title && !content.trim()){
+      alert("Escreva ao menos um título ou conteúdo antes de salvar.");
+      return;
+    }
+    try {
+      if(editingId){
+        const updated = await apiPut(`/notes/${editingId}`, {
+          title: title || "Sem título",
+          content: content,
+          is_html: false
+        });
+        const idx = notas.findIndex(n => n.id === editingId);
+        if(idx >= 0) notas[idx] = updated;
+      }else{
+        const created = await apiPost('/notes', {
+          title: title || "Sem título",
+          content: content,
+          isHtml: false,
+          tilt: randomTilt(),
+          tab: TAB_COLORS[Math.floor(Math.random()*TAB_COLORS.length)]
+        });
+        notas.push(created);
+      }
+      closeEditor();
+      render();
+    } catch(e) {
+      alert("Erro ao salvar: " + e.message);
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if(e.key === "Escape"){
+      if(editOverlay.classList.contains("open")) closeEditor();
+      else if(viewOverlay.classList.contains("open")) closeViewer();
+    }
+  });
+
+  // ---------- boot ----------
+  load();
+})();
+</script>
+</body>
+</html>
